@@ -46,6 +46,17 @@ SERVICES: dict[str, BaseModuleService] = {
     "metric_api": MetricApiService(),
 }
 
+# 受控派送能力挂在报告分发服务上；保留常见别名，方便按调用方命名取服务。
+for _alias in (
+    "controlled_report",
+    "report_delivery",
+    "controlled_delivery",
+    "chapter_grant",
+    "report_chapter_grant",
+    "report_receipt",
+):
+    SERVICES[_alias] = SERVICES["report_dist"]
+
 
 def service_for(module: str) -> BaseModuleService | None:
     return SERVICES.get(module)

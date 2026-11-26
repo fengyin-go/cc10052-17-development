@@ -9,6 +9,11 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.controlled_report import (
+    ControlledReportService,
+    ReportDeliveryService,
+    controlled_delivery,
+)
 from app.store import store
 
 
@@ -22,12 +27,50 @@ class ReportDistService(BaseModuleService):
     ACTION_RULES = {"开始分发": "已送达", "重试分发": "送达失败"}
     NEGATIVE_ACTIONS = []
 
+    def __getattr__(self, name: str):
+        # 受控派送的完整领域能力集中在 controlled_report，同时保留本类的旧接口。
+        return getattr(controlled_delivery, name)
+
+    def run_action(self, entry_id: int, action: str, payload: Any = None) -> tuple[dict[str, Any] | None, str]:
+        """通用资源动作入口；受控副本的新流程在这里分派到专门方法。"""
+        data: dict[str, Any] = {}
+        if isinstance(payload, dict):
+            data.update(payload)
+        elif payload is not None:
+            data.update(getattr(payload, "model_dump", lambda: {})())
+            data.update(getattr(payload, "model_extra", None) or {})
+        action = (action or "").strip()
+
+        controlled = controlled_delivery.get_copy(entry_id)
+        if controlled is not None:
+            if action in {"领取", "领走", "claim", "checkout", "pickup"}:
+                result = controlled_delivery.claim_copy(entry_id, **data)
+            elif action in {"确认签收", "签收", "确认", "confirm", "acknowledge"}:
+                result = controlled_delivery.confirm_receipt(entry_id, **data)
+            elif action in {"收回", "拦截", "作废", "取消", "recall", "withhold", "cancel"}:
+                result = controlled_delivery.withhold_copy(entry_id, **data)
+            elif action in {"办理", "办理冲突", "办理待发副本", "处理", "处理冲突", "resolve", "process"}:
+                result = controlled_delivery.process_pending_copy(entry_id, **data)
+            elif action in {"开始分发", "分发", "发送", "送达", "dispatch", "send", "deliver"}:
+                result = controlled_delivery.send_copy(entry_id, **data)
+            else:
+                return super().run_action(entry_id, action)
+            if result.get("ok", True):
+                return result.get("entry") or controlled_delivery.get_copy(entry_id), result.get("message", "")
+            return None, result.get("message", "动作未完成")
+
+        return super().run_action(entry_id, action)
+
     # ---- 业务扩展：多渠道送达与回执闭环 ----
 
-    def dispatch(self, entry_id: int) -> dict[str, Any]:
+    def dispatch(self, entry_id: int, **kwargs: Any) -> dict[str, Any]:
         """执行分发送达并把回执写回报告生成器。"""
         entry = store.find(self.MODULE, entry_id)
-        if entry is None or entry.get("status") != "排队中":
+        if entry is None:
+            return {"ok": False, "message": f"分发记录 {entry_id} 不存在"}
+        if entry.get("受控副本") or entry.get("copy_id"):
+            return controlled_delivery.send_copy(entry_id, **kwargs)
+        if entry.get("status") != "排队中":
             return {"ok": False, "message": "仅排队中批次可分发"}
         report_code = str(entry.get("报告编码", ""))
         report = next((r for r in store.rows("report_gen") if r.get("报告编码") == report_code), None)
@@ -58,10 +101,15 @@ class ReportDistService(BaseModuleService):
         return {"ok": True, "message": f"渠道切换为 {entry['分发渠道']} 并重新排队"}
 
     def batch_dispatch(self) -> dict[str, Any]:
-        """批量分发全部排队中批次。"""
-        queued = [r for r in store.rows(self.MODULE) if r.get("status") == "排队中"]
+        """批量分发全部排队中，以及已领取但尚未离开队列的受控待发副本。"""
+        rows = store.rows(self.MODULE)
+        pending = [
+            r for r in rows
+            if r.get("status") == "排队中"
+            or (r.get("受控副本") and r.get("status") in {"已领取", "待发送"} and not r.get("left_dispatch_queue"))
+        ]
         done, failed = 0, 0
-        for row in queued:
+        for row in pending:
             if self.dispatch(int(row.get("id", 0))).get("ok"):
                 done += 1
             else:

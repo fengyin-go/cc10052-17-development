@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.controlled_report import ControlledReportService, controlled_delivery
 from app.store import store
 
 
@@ -22,9 +23,47 @@ class ReportGenService(BaseModuleService):
     ACTION_RULES = {"开始生成": "生成中", "重试生成": "生成失败"}
     NEGATIVE_ACTIONS = []
 
+    def __getattr__(self, name: str):
+        return getattr(controlled_delivery, name)
+
+    def select_chapters(self, entry_id: int, chapters: list[Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """报告生成器的章节选择入口，选择结果留在报告上，生成时形成不可变版次。"""
+        return controlled_delivery.select_chapters(entry_id, chapters=chapters, **kwargs)
+
+    def generate_with_chapters(self, entry_id: int, chapters: list[Any] | None = None,
+                               recipients: list[Any] | None = None, **kwargs: Any) -> dict[str, Any]:
+        return self.generate_report(entry_id, selected_chapters=chapters, recipients=recipients, **kwargs)
+
+    generate_and_distribute = generate_with_chapters
+
+    def run_action(self, entry_id: int, action: str, payload: Any = None) -> tuple[dict[str, Any] | None, str]:
+        data: dict[str, Any] = {}
+        if isinstance(payload, dict):
+            data.update(payload)
+        elif payload is not None:
+            data.update(getattr(payload, "model_dump", lambda: {})())
+            data.update(getattr(payload, "model_extra", None) or {})
+        action = (action or "").strip()
+        # 只有调用方在通用动作里显式携带章节/接收方时才进入受控生成流程，
+        # 不带扩展参数时保持原有通用状态流转，避免影响既有页面和测试。
+        if action in {"开始生成", "生成报告", "生成并派送", "受控生成", "选择章节并生成", "generate", "generate_report"} and (
+            data.get("chapters") or data.get("selected_chapters") or data.get("recipients") or data.get("receivers")
+        ):
+            result = self.generate_report(entry_id, **data)
+            if result.get("ok", True):
+                return result.get("entry") or controlled_delivery.resolve_report(entry_id), result.get("message", "")
+            return None, result.get("message", "报告生成失败")
+        return super().run_action(entry_id, action)
+
     # ---- 业务扩展：报告编排与成品分发 ----
 
-    def generate_report(self, entry_id: int) -> dict[str, Any]:
+    def generate_report(
+        self,
+        entry_id: int,
+        selected_chapters: list[Any] | None = None,
+        recipients: list[Any] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
         """聚合检验与归因结论生成报告，完成后登记分发批次。"""
         entry = store.find(self.MODULE, entry_id)
         if entry is None or entry.get("status") != "排队中":
@@ -48,6 +87,36 @@ class ReportGenService(BaseModuleService):
         entry["生成状态"] = "已完成"
         entry["pending"] = False
         entry["结论条数"] = str(len(significant) + len(attributed))
+
+        chapters = selected_chapters
+        if chapters is None:
+            chapters = kwargs.get("chapters") or kwargs.get("章节选择")
+        version_result = controlled_delivery.build_version(
+            entry,
+            selected_chapters=chapters,
+            version=kwargs.get("version") or kwargs.get("report_version") or kwargs.get("报告版次"),
+            supplied_chapters=kwargs.get("chapter_definitions"),
+        )
+        version = version_result.get("version")
+
+        if recipients is None:
+            recipients = kwargs.get("receivers") or kwargs.get("接收方")
+        if recipients:
+            delivery = controlled_delivery.dispatch_report(
+                entry,
+                version=(version or {}).get("report_version"),
+                recipients=recipients,
+                grants=kwargs.get("grants") or kwargs.get("chapter_grants"),
+                distributor=kwargs.get("distributor"),
+                channel=kwargs.get("channel"),
+                strict=kwargs.get("strict", False),
+            )
+            delivery["version"] = version
+            delivery["report"] = entry
+            entry["受控派送批次"] = delivery.get("batch_id")
+            entry["交付明细"] = delivery.get("delivery_details") or []
+            return delivery
+
         dist_rows = store.rows("report_dist")
         dist_rows.append({
             "id": max((int(r.get("id", 0)) for r in dist_rows), default=0) + 1,
@@ -60,7 +129,8 @@ class ReportGenService(BaseModuleService):
             "pending": True,
             "abnormal": False,
         })
-        return {"ok": True, "message": f"报告已生成（结论 {entry['结论条数']} 条）并排队分发"}
+        return {"ok": True, "message": f"报告已生成（结论 {entry['结论条数']} 条）并排队分发",
+                "entry": entry, "report": entry, "version": version}
 
     def retry_failed(self, entry_id: int) -> dict[str, Any]:
         """重试生成失败报告，重新校验数据依赖后回到排队。"""
